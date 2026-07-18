@@ -20,6 +20,14 @@ from sglang.srt.managers.scheduler_components.self_benchmark import (
     BenchmarkPointResult,
     SelfBenchmark,
 )
+from sglang.srt.managers.scheduler_components.self_benchmark_samplers import (
+    AttentionProfilePrefillSampler,
+    CudaGraphPrefillSampler,
+    HaltonMaximinSparsifier,
+    PrefillCandidate,
+    _cudagraph_axis_points,
+    _uniformly_limit_axis,
+)
 from sglang.srt.observability.forward_pass_metrics import (
     ForwardPassMetrics,
     ScheduledRequestMetrics,
@@ -49,15 +57,20 @@ def _make_scheduler(output_path: str):
             model_path="test-model",
             served_model_name=None,
             benchmark_mode="agg",
-            benchmark_prefill_granularity=2,
-            benchmark_prefill_kv_read_granularity=1,
-            benchmark_decode_length_granularity=2,
-            benchmark_decode_batch_granularity=2,
+            benchmark_prefill_sampler="cuda_graph",
+            benchmark_attention_profile_sample_ratio=0.25,
+            benchmark_attention_profile_halton_ratio=0.25,
+            benchmark_cuda_graph_prefill_max_new_token_samples=4,
+            benchmark_cuda_graph_prefill_max_kv_read_token_samples=4,
+            benchmark_cuda_graph_prefill_max_batch_size_samples=2,
+            benchmark_cuda_graph_decode_max_kv_read_token_samples=4,
+            benchmark_cuda_graph_decode_max_batch_size_samples=4,
             benchmark_warmup_iterations=0,
             benchmark_output_path=output_path,
             chunked_prefill_size=None,
             cuda_graph_config=types.SimpleNamespace(
-                decode=types.SimpleNamespace(max_bs=4)
+                prefill=types.SimpleNamespace(backend="disabled", max_bs=16, bs=[]),
+                decode=types.SimpleNamespace(backend="full", max_bs=4, bs=[1, 2, 4]),
             ),
             node_rank=0,
             nnodes=1,
@@ -144,12 +157,17 @@ class TestSelfBenchmark(CustomTestCase):
     def test_prefill_point_collects_fpm_and_writes_output(self):
         benchmark = SelfBenchmark(self._scheduler())
         running_output = self._read_output(benchmark)
+        self.assertEqual(running_output["schema_version"], 2)
         self.assertEqual(running_output["scope"], "local_diagnostics")
         self.assertEqual(running_output["status"], "running")
         self.assertFalse(running_output["valid"])
         self.assertEqual(running_output["run_id"], "test-run")
 
-        point = BenchmarkPoint(point_type="prefill", isl=10)
+        point = BenchmarkPoint(
+            point_type="prefill",
+            num_prefill_requests=1,
+            prefill_new_kv_tokens=10,
+        )
         self._start_point(benchmark, point)
 
         fpm = ForwardPassMetrics(
@@ -169,6 +187,7 @@ class TestSelfBenchmark(CustomTestCase):
 
         self.assertFalse(benchmark.active)
         output = self._read_output(benchmark)
+        self.assertEqual(output["schema_version"], 2)
         self.assertEqual(output["scope"], "local_diagnostics")
         self.assertEqual(output["status"], "complete")
         self.assertTrue(output["valid"])
@@ -187,6 +206,140 @@ class TestSelfBenchmark(CustomTestCase):
                 "num_prefill_requests"
             ],
             1,
+        )
+
+    def test_logs_selected_point_count_and_sampler_names(self):
+        with self.assertLogs(
+            "sglang.srt.managers.scheduler_components.self_benchmark",
+            level="INFO",
+        ) as logs:
+            benchmark = SelfBenchmark(self._scheduler())
+
+        prefill_points = sum(point.point_type == "prefill" for point in benchmark._grid)
+        decode_points = sum(point.point_type == "decode" for point in benchmark._grid)
+        expected = (
+            f"Self-benchmark selected {len(benchmark._grid)} point(s) to sample "
+            f"(prefill={prefill_points} via CudaGraphPrefillSampler, "
+            f"decode={decode_points} via CudaGraphDecodeSampler)"
+        )
+        self.assertTrue(any(expected in message for message in logs.output))
+
+    def test_cuda_graph_axis_keeps_mandatory_eager_powers_outside_budget(self):
+        axis = _cudagraph_axis_points([4, 8], 64)
+
+        limited = _uniformly_limit_axis(
+            axis,
+            1,
+            mandatory=[16, 32, 64],
+        )
+
+        self.assertTrue({16, 32, 64}.issubset(limited))
+        self.assertEqual(len(set(limited) - {16, 32, 64}), 1)
+
+    def test_cuda_graph_sampler_keeps_complete_non_power_of_two_eager_tail(self):
+        scheduler = self._scheduler()
+        scheduler.max_req_input_len = 129
+        scheduler.max_req_len = 130
+        scheduler.max_total_num_tokens = 1024
+        scheduler.max_prefill_tokens = 64
+        scheduler.server_args.cuda_graph_config.prefill = types.SimpleNamespace(
+            backend="full", max_bs=5, bs=[5]
+        )
+        sampler = CudaGraphPrefillSampler(
+            scheduler,
+            max_new_token_samples=1,
+            max_kv_read_token_samples=1,
+            max_batch_size_samples=1,
+        )
+
+        new_token_points = {point.prefill_new_kv_tokens for point in sampler.sample()}
+
+        self.assertEqual(new_token_points, {5, 6, 10, 20, 40, 64})
+
+    def test_halton_maximin_uses_ratio_and_keeps_corner_anchors(self):
+        points = [
+            PrefillCandidate(batch_size, new_tokens, kv_read_tokens)
+            for batch_size in (1, 2, 4)
+            for new_tokens in (4, 8, 16)
+            for kv_read_tokens in (0, 8, 16)
+        ]
+        sparsifier = HaltonMaximinSparsifier(
+            sample_ratio=0.25,
+            halton_ratio=0.25,
+        )
+
+        selected = sparsifier.sparsify(points)
+
+        self.assertGreaterEqual(len(selected), 8)
+        self.assertEqual(len(selected), len(set(selected)))
+        self.assertIn(PrefillCandidate(1, 4, 0), selected)
+        self.assertIn(PrefillCandidate(4, 16, 16), selected)
+
+    def test_attention_profile_sampler_requires_dsa_and_prefix_cache(self):
+        scheduler = self._scheduler()
+        scheduler.model_config = types.SimpleNamespace(index_head_dim=None)
+        sampler = AttentionProfilePrefillSampler(
+            scheduler,
+            sample_ratio=0.25,
+            halton_ratio=0.25,
+        )
+
+        with self.assertRaisesRegex(ValueError, "requires a DSA model"):
+            sampler.sample()
+
+        scheduler.model_config.index_head_dim = 128
+        with self.assertRaisesRegex(ValueError, "requires prefix caching"):
+            sampler.sample()
+
+    def test_attention_profile_sampler_maps_table_to_aggregate_points(self):
+        scheduler = self._scheduler()
+        scheduler.page_size = 1
+        scheduler.max_req_input_len = 65
+        scheduler.max_req_len = 66
+        scheduler.max_total_num_tokens = 1024
+        scheduler.max_prefill_tokens = 64
+        scheduler.model_config = types.SimpleNamespace(index_head_dim=128)
+        scheduler.tree_cache.disable = False
+        sampler = AttentionProfilePrefillSampler(
+            scheduler,
+            sample_ratio=1.0,
+            halton_ratio=0.25,
+        )
+        sampler.BATCH_SIZES = (1, 2)
+        sampler.NEW_TOKENS_PER_REQUEST = (1, 4)
+        sampler.KV_READ_TOKENS_PER_REQUEST = (0, 8)
+        sampler.MODEL_CONTEXT_CEILINGS = ()
+
+        points = sampler.sample()
+
+        self.assertEqual(
+            set(points),
+            {
+                BenchmarkPoint(
+                    point_type="prefill",
+                    num_prefill_requests=1,
+                    prefill_new_kv_tokens=4,
+                    prefill_kv_read_tokens=0,
+                ),
+                BenchmarkPoint(
+                    point_type="prefill",
+                    num_prefill_requests=1,
+                    prefill_new_kv_tokens=4,
+                    prefill_kv_read_tokens=8,
+                ),
+                BenchmarkPoint(
+                    point_type="prefill",
+                    num_prefill_requests=2,
+                    prefill_new_kv_tokens=8,
+                    prefill_kv_read_tokens=0,
+                ),
+                BenchmarkPoint(
+                    point_type="prefill",
+                    num_prefill_requests=2,
+                    prefill_new_kv_tokens=8,
+                    prefill_kv_read_tokens=16,
+                ),
+            },
         )
 
     def test_finish_notifies_scheduler_after_writing_output(self):
@@ -348,7 +501,11 @@ class TestSelfBenchmark(CustomTestCase):
 
     def test_decode_point_ignores_setup_prefill_until_decode_pass(self):
         benchmark = SelfBenchmark(self._scheduler())
-        point = BenchmarkPoint(point_type="decode", context_length=8, batch_size=2)
+        point = BenchmarkPoint(
+            point_type="decode",
+            num_decode_requests=2,
+            decode_kv_read_tokens=16,
+        )
         self._start_point(benchmark, point)
 
         prefill_fpm = self._fpm(num_prefill_requests=2)
@@ -374,7 +531,11 @@ class TestSelfBenchmark(CustomTestCase):
 
     def test_prefill_point_accumulates_fpms_until_request_finishes(self):
         benchmark = SelfBenchmark(self._scheduler())
-        point = BenchmarkPoint(point_type="prefill", isl=32)
+        point = BenchmarkPoint(
+            point_type="prefill",
+            num_prefill_requests=1,
+            prefill_new_kv_tokens=32,
+        )
         req = _FakeReq(finished=False)
         self._start_point(benchmark, point, active_reqs=[req])
 
@@ -415,7 +576,11 @@ class TestSelfBenchmark(CustomTestCase):
 
     def test_maybe_schedule_next_advances_current_point_finished_after_observe(self):
         benchmark = SelfBenchmark(self._scheduler())
-        point = BenchmarkPoint(point_type="prefill", isl=32)
+        point = BenchmarkPoint(
+            point_type="prefill",
+            num_prefill_requests=1,
+            prefill_new_kv_tokens=32,
+        )
         req = _FakeReq(finished=False)
         self._start_point(benchmark, point, active_reqs=[req])
 
@@ -451,7 +616,7 @@ class TestSelfBenchmark(CustomTestCase):
         decode_points = [p for p in benchmark._grid if p.point_type == "decode"]
         self.assertGreater(len(decode_points), 0)
         self.assertLessEqual(
-            max(p.context_length for p in decode_points),
+            max(p.decode_kv_read_tokens / p.num_decode_requests for p in decode_points),
             10,
         )
 
@@ -466,7 +631,7 @@ class TestSelfBenchmark(CustomTestCase):
         decode_points = [p for p in benchmark._grid if p.point_type == "decode"]
         self.assertGreater(len(decode_points), 0)
         self.assertLessEqual(
-            max(p.context_length for p in decode_points),
+            max(p.decode_kv_read_tokens / p.num_decode_requests for p in decode_points),
             80,
         )
 
@@ -480,7 +645,7 @@ class TestSelfBenchmark(CustomTestCase):
         benchmark = SelfBenchmark(scheduler)
 
         decode_points = [p for p in benchmark._grid if p.point_type == "decode"]
-        self.assertEqual(max(p.batch_size for p in decode_points), 7)
+        self.assertEqual(max(p.num_decode_requests for p in decode_points), 7)
 
     def test_synthetic_decode_models_prefill_to_decode_boundary(self):
         scheduler = _prepare_decode_scheduler(self._scheduler())
@@ -488,31 +653,35 @@ class TestSelfBenchmark(CustomTestCase):
         captured = {}
         fake_batch = object()
 
-        def fake_build_synthetic_decode_batch(reqs, context_length):
+        def fake_build_synthetic_decode_batch(reqs, context_lengths):
             captured["reqs"] = reqs
-            captured["context_length"] = context_length
+            captured["context_lengths"] = context_lengths
             return fake_batch
 
         benchmark._decode_batch_builder.build = fake_build_synthetic_decode_batch
 
-        injected = benchmark._inject_synthetic_decode(context_length=8, batch_size=2)
+        injected = benchmark._inject_synthetic_decode(
+            total_kv_read_tokens=17, batch_size=2
+        )
 
         self.assertEqual(injected, 2)
         self.assertIs(scheduler.running_batch, fake_batch)
-        self.assertEqual(captured["context_length"], 8)
+        self.assertEqual(captured["context_lengths"], [9, 8])
         self.assertEqual(benchmark._active_reqs, captured["reqs"])
 
-        for req in captured["reqs"]:
+        for req, context_length in zip(
+            captured["reqs"], captured["context_lengths"], strict=True
+        ):
             self.assertEqual(req.sampling_params.max_new_tokens, 2)
             self.assertEqual(list(req.output_ids), [SELF_BENCHMARK_DUMMY_TOKEN_ID])
             self.assertEqual(
                 list(req.fill_ids),
                 list(req.origin_input_ids) + [SELF_BENCHMARK_DUMMY_TOKEN_ID],
             )
-            self.assertEqual(req.seqlen, 9)
-            self.assertEqual(req.kv_committed_len, 8)
-            self.assertEqual(req.kv_allocated_len, 8)
-            self.assertEqual(req.already_computed, 8)
+            self.assertEqual(req.seqlen, context_length + 1)
+            self.assertEqual(req.kv_committed_len, context_length)
+            self.assertEqual(req.kv_allocated_len, context_length)
+            self.assertEqual(req.already_computed, context_length)
             self.assertFalse(req.finished())
 
     def test_synthetic_decode_skips_if_two_tokens_cannot_be_generated(self):
@@ -527,7 +696,9 @@ class TestSelfBenchmark(CustomTestCase):
 
         benchmark._decode_batch_builder.build = fail_build_synthetic_decode_batch
 
-        injected = benchmark._inject_synthetic_decode(context_length=8, batch_size=2)
+        injected = benchmark._inject_synthetic_decode(
+            total_kv_read_tokens=16, batch_size=2
+        )
 
         self.assertEqual(injected, 0)
         self.assertEqual(benchmark._active_reqs, [])
@@ -543,8 +714,11 @@ class TestSelfBenchmark(CustomTestCase):
 
         prefill_points = [p for p in benchmark._grid if p.point_type == "prefill"]
         self.assertGreater(len(prefill_points), 0)
-        self.assertEqual(max(p.isl for p in prefill_points), 62)
-        self.assertTrue(all(p.kv_read_tokens == 0 for p in prefill_points))
+        self.assertGreater(
+            max(p.prefill_new_kv_tokens for p in prefill_points),
+            scheduler.server_args.chunked_prefill_size,
+        )
+        self.assertTrue(all(p.prefill_kv_read_tokens == 0 for p in prefill_points))
 
     def test_prefill_grid_is_capped_by_forward_token_budget(self):
         scheduler = self._scheduler()
@@ -557,54 +731,49 @@ class TestSelfBenchmark(CustomTestCase):
 
         prefill_points = [p for p in benchmark._grid if p.point_type == "prefill"]
         self.assertGreater(len(prefill_points), 0)
-        self.assertEqual(max(p.isl for p in prefill_points), 1024)
+        self.assertEqual(max(p.prefill_new_kv_tokens for p in prefill_points), 1024)
         self.assertTrue(
-            all(p.isl <= scheduler.max_prefill_tokens for p in prefill_points)
+            all(
+                p.prefill_new_kv_tokens <= scheduler.max_prefill_tokens
+                for p in prefill_points
+            )
         )
 
-    def test_prefill_kv_read_grid_crosses_with_isl(self):
+    def test_prefill_cuda_graph_grid_crosses_new_tokens_and_kv_reads(self):
         scheduler = self._scheduler()
         scheduler.server_args.benchmark_mode = "prefill"
-        scheduler.server_args.benchmark_prefill_kv_read_granularity = 3
+        scheduler.tree_cache.disable = False
 
         benchmark = SelfBenchmark(scheduler)
 
         prefill_points = [p for p in benchmark._grid if p.point_type == "prefill"]
-        self.assertEqual(
-            [(p.isl, p.kv_read_tokens) for p in prefill_points],
-            [
-                (10, 0),
-                (10, 4),
-                (10, 9),
-                (15, 0),
-                (15, 7),
-                (15, 14),
-            ],
-        )
+        self.assertGreater(len({p.prefill_new_kv_tokens for p in prefill_points}), 1)
+        self.assertTrue(any(p.prefill_kv_read_tokens > 0 for p in prefill_points))
 
     def test_prefill_kv_read_grid_aligns_to_page_size(self):
         scheduler = self._scheduler()
         scheduler.page_size = 8
         scheduler.server_args.benchmark_mode = "prefill"
-        scheduler.server_args.benchmark_prefill_kv_read_granularity = 4
+        scheduler.tree_cache.disable = False
         scheduler.max_req_input_len = 40
 
         benchmark = SelfBenchmark(scheduler)
 
         prefill_points = [p for p in benchmark._grid if p.point_type == "prefill"]
-        self.assertTrue(all(p.kv_read_tokens % 8 == 0 for p in prefill_points))
-        self.assertTrue(all(p.kv_read_tokens <= p.isl - 1 for p in prefill_points))
-        self.assertIn(
-            BenchmarkPoint(point_type="prefill", isl=39, kv_read_tokens=32),
-            prefill_points,
-        )
+        self.assertTrue(all(p.prefill_kv_read_tokens % 8 == 0 for p in prefill_points))
 
     def test_prefill_kv_read_point_seeds_then_measures_with_same_extra_key(self):
         scheduler = self._scheduler()
         scheduler.server_args.benchmark_mode = "prefill"
         benchmark = SelfBenchmark(scheduler)
-        point = BenchmarkPoint(point_type="prefill", isl=16, kv_read_tokens=8)
+        point = BenchmarkPoint(
+            point_type="prefill",
+            num_prefill_requests=1,
+            prefill_new_kv_tokens=8,
+            prefill_kv_read_tokens=8,
+        )
         calls = []
+        cache_validation_calls = []
 
         def fake_inject_requests(**kwargs):
             calls.append(kwargs)
@@ -614,34 +783,43 @@ class TestSelfBenchmark(CustomTestCase):
         benchmark._grid = [point]
         benchmark._grid_index = 0
         benchmark._inject_requests = fake_inject_requests
-        benchmark._cached_kv_read_tokens_for_point = (
-            lambda cached_point, _extra_key: cached_point.kv_read_tokens
-        )
+
+        def fake_cached_kv_read_tokens(prompt_len, extra_key):
+            cache_validation_calls.append((prompt_len, extra_key))
+            return 8
+
+        benchmark._cached_kv_read_tokens = fake_cached_kv_read_tokens
 
         benchmark.maybe_schedule_next()
 
         self.assertIsNone(benchmark._current)
         self.assertIs(benchmark._pending_seed_point, point)
         self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0]["prompt_len"], 8)
+        self.assertEqual(calls[0]["prompt_lens"], [8])
         self.assertEqual(calls[0]["max_tokens"], 0)
         self.assertFalse(calls[0]["track_active"])
 
         benchmark.maybe_schedule_next()
 
         self.assertIsNotNone(benchmark._current)
+        self.assertEqual(cache_validation_calls, [(16, calls[0]["extra_keys"][0])])
         self.assertEqual(len(calls), 2)
-        self.assertEqual(calls[1]["prompt_len"], 16)
+        self.assertEqual(calls[1]["prompt_lens"], [16])
         self.assertEqual(calls[1]["max_tokens"], 1)
         self.assertTrue(calls[1]["track_active"])
-        self.assertEqual(calls[0]["extra_key"], calls[1]["extra_key"])
-        self.assertIsNone(benchmark._pending_seed_extra_key)
+        self.assertEqual(calls[0]["extra_keys"], calls[1]["extra_keys"])
+        self.assertIsNone(benchmark._pending_seed_extra_keys)
 
     def test_prefill_kv_read_point_skips_when_seed_validation_misses(self):
         scheduler = self._scheduler()
         scheduler.server_args.benchmark_mode = "prefill"
         benchmark = SelfBenchmark(scheduler)
-        point = BenchmarkPoint(point_type="prefill", isl=16, kv_read_tokens=8)
+        point = BenchmarkPoint(
+            point_type="prefill",
+            num_prefill_requests=1,
+            prefill_new_kv_tokens=8,
+            prefill_kv_read_tokens=8,
+        )
         calls = []
 
         def fake_inject_requests(**kwargs):
@@ -652,7 +830,7 @@ class TestSelfBenchmark(CustomTestCase):
         benchmark._grid = [point]
         benchmark._grid_index = 0
         benchmark._inject_requests = fake_inject_requests
-        benchmark._cached_kv_read_tokens_for_point = lambda _point, _extra_key: 0
+        benchmark._cached_kv_read_tokens = lambda _prompt_len, _extra_key: 0
 
         benchmark.maybe_schedule_next()
         benchmark.maybe_schedule_next()
@@ -719,20 +897,24 @@ class TestSelfBenchmark(CustomTestCase):
         alloc_for_extend = mock.Mock(
             return_value=(out_cache_loc, req_pool_indices, req_pool_indices_cpu)
         )
-        with mock.patch.object(
-            self_benchmark_decode_module.ScheduleBatch,
-            "init_new",
-            staticmethod(lambda **kwargs: _FakeBatch(**kwargs)),
-        ), mock.patch.object(
-            self_benchmark_decode_module.SamplingBatchInfo,
-            "from_schedule_batch",
-            staticmethod(lambda batch, vocab_size: object()),
-        ), mock.patch.object(
-            self_benchmark_decode_module, "alloc_for_extend", alloc_for_extend
+        with (
+            mock.patch.object(
+                self_benchmark_decode_module.ScheduleBatch,
+                "init_new",
+                staticmethod(lambda **kwargs: _FakeBatch(**kwargs)),
+            ),
+            mock.patch.object(
+                self_benchmark_decode_module.SamplingBatchInfo,
+                "from_schedule_batch",
+                staticmethod(lambda batch, vocab_size: object()),
+            ),
+            mock.patch.object(
+                self_benchmark_decode_module, "alloc_for_extend", alloc_for_extend
+            ),
         ):
             reqs = [benchmark._new_synthetic_req(prompt_len=8, max_tokens=2)]
             reqs[0].output_ids.append(SELF_BENCHMARK_DUMMY_TOKEN_ID)
-            batch = benchmark._decode_batch_builder.build(reqs, context_length=8)
+            batch = benchmark._decode_batch_builder.build(reqs, context_lengths=[8])
 
         alloc_for_extend.assert_called_once_with(batch)
         self.assertIs(batch.out_cache_loc, out_cache_loc)
@@ -785,7 +967,9 @@ class TestSelfBenchmark(CustomTestCase):
                 benchmark._decode_batch_builder.cleanup = cleanup
 
                 with self.assertRaises(AttributeError) as raised:
-                    benchmark._inject_synthetic_decode(context_length=8, batch_size=2)
+                    benchmark._inject_synthetic_decode(
+                        total_kv_read_tokens=16, batch_size=2
+                    )
 
                 self.assertIs(raised.exception, build_error)
                 cleanup.assert_called_once()
@@ -813,8 +997,16 @@ class TestSelfBenchmark(CustomTestCase):
 
     def test_partial_sweep_records_skipped_point_and_is_invalid(self):
         benchmark = SelfBenchmark(self._scheduler())
-        completed = BenchmarkPoint(point_type="prefill", isl=10)
-        skipped = BenchmarkPoint(point_type="decode", context_length=1, batch_size=1)
+        completed = BenchmarkPoint(
+            point_type="prefill",
+            num_prefill_requests=1,
+            prefill_new_kv_tokens=10,
+        )
+        skipped = BenchmarkPoint(
+            point_type="decode",
+            num_decode_requests=1,
+            decode_kv_read_tokens=1,
+        )
         benchmark.phase = BenchmarkPhase.SWEEP
         benchmark._grid = [completed, skipped]
         benchmark._grid_index = 1
@@ -840,7 +1032,11 @@ class TestSelfBenchmark(CustomTestCase):
 
     def test_completed_point_without_metrics_is_skipped(self):
         benchmark = SelfBenchmark(self._scheduler())
-        point = BenchmarkPoint(point_type="prefill", isl=10)
+        point = BenchmarkPoint(
+            point_type="prefill",
+            num_prefill_requests=1,
+            prefill_new_kv_tokens=10,
+        )
         self._start_point(benchmark, point)
 
         benchmark._save_current_point()
@@ -866,7 +1062,11 @@ class TestSelfBenchmark(CustomTestCase):
         self.assertFalse(benchmark._write_results)
         self.assertTrue(scheduler.enable_fpm)
 
-        point = BenchmarkPoint(point_type="prefill", isl=10)
+        point = BenchmarkPoint(
+            point_type="prefill",
+            num_prefill_requests=1,
+            prefill_new_kv_tokens=10,
+        )
         self._start_point(benchmark, point)
         batch = types.SimpleNamespace(forward_mode=_FakeForwardMode(is_extend=True))
 

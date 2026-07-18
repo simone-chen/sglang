@@ -518,16 +518,13 @@ class TestContextParallelServerArgs(CustomTestCase):
 
 
 class TestBenchmarkArgs(unittest.TestCase):
-    _GRID_AXES = {
-        "prefill": (
-            "benchmark_prefill_granularity",
-            "benchmark_prefill_kv_read_granularity",
-        ),
-        "decode": (
-            "benchmark_decode_length_granularity",
-            "benchmark_decode_batch_granularity",
-        ),
-    }
+    _SAMPLE_LIMITS = (
+        "benchmark_cuda_graph_prefill_max_new_token_samples",
+        "benchmark_cuda_graph_prefill_max_kv_read_token_samples",
+        "benchmark_cuda_graph_prefill_max_batch_size_samples",
+        "benchmark_cuda_graph_decode_max_kv_read_token_samples",
+        "benchmark_cuda_graph_decode_max_batch_size_samples",
+    )
 
     @staticmethod
     def _make_args(**overrides):
@@ -556,67 +553,37 @@ class TestBenchmarkArgs(unittest.TestCase):
         ):
             self._make_args(use_ray=True)
 
-    def test_benchmark_granularity_out_of_range_rejected(self):
+    def test_benchmark_sample_limit_out_of_range_rejected(self):
         invalid_values = (
             (0, "must be >= 1"),
             (-1, "must be >= 1"),
             (1025, "must be <= 1024"),
         )
-        for axes in self._GRID_AXES.values():
-            for arg in axes:
-                for value, error in invalid_values:
-                    with self.subTest(arg=arg, value=value):
-                        with self.assertRaisesRegex(ValueError, error):
-                            self._make_args(**{arg: value})
+        for arg in self._SAMPLE_LIMITS:
+            for value, error in invalid_values:
+                with self.subTest(arg=arg, value=value):
+                    with self.assertRaisesRegex(ValueError, error):
+                        self._make_args(**{arg: value})
 
-    def test_benchmark_granularity_limit_allowed(self):
-        # A non-active grid does not contribute to the requested point total.
-        for mode, inactive_mode in (("prefill", "decode"), ("decode", "prefill")):
-            overrides = {arg: 1024 for arg in self._GRID_AXES[inactive_mode]}
-            with self.subTest(mode=mode):
-                self._make_args(benchmark_mode=mode, **overrides)
+    def test_benchmark_sample_limit_allowed(self):
+        for arg in self._SAMPLE_LIMITS:
+            with self.subTest(arg=arg):
+                self._make_args(**{arg: 1024})
 
-        # This value is used by the documented high-granularity prefill example.
-        self._make_args(benchmark_mode="prefill", benchmark_prefill_granularity=512)
+    def test_benchmark_attention_profile_ratios_are_bounded(self):
+        for arg in (
+            "benchmark_attention_profile_sample_ratio",
+            "benchmark_attention_profile_halton_ratio",
+        ):
+            for value in (0, -0.1, 1.1):
+                with self.subTest(arg=arg, value=value):
+                    with self.assertRaisesRegex(ValueError, "must be > 0 and <= 1"):
+                        self._make_args(**{arg: value})
 
-    def test_benchmark_grid_point_limit(self):
-        cases = (
-            (
-                "prefill",
-                dict(
-                    benchmark_prefill_granularity=64,
-                    benchmark_prefill_kv_read_granularity=64,
-                ),
-                dict(benchmark_prefill_granularity=65),
-            ),
-            (
-                "decode",
-                dict(
-                    benchmark_decode_length_granularity=64,
-                    benchmark_decode_batch_granularity=64,
-                ),
-                dict(benchmark_decode_length_granularity=65),
-            ),
-            (
-                "agg",
-                dict(
-                    benchmark_prefill_granularity=32,
-                    benchmark_prefill_kv_read_granularity=64,
-                    benchmark_decode_length_granularity=32,
-                    benchmark_decode_batch_granularity=64,
-                ),
-                dict(benchmark_decode_length_granularity=33),
-            ),
-        )
-        for mode, boundary, overflow in cases:
-            with self.subTest(mode=mode, case="boundary"):
-                self._make_args(benchmark_mode=mode, **boundary)
-            with self.subTest(mode=mode, case="overflow"):
-                overflow_args = {**boundary, **overflow}
-                with self.assertRaisesRegex(
-                    ValueError, rf"--benchmark-mode {mode} requests .* maximum is 4096"
-                ):
-                    self._make_args(benchmark_mode=mode, **overflow_args)
+    def test_benchmark_attention_profile_ratio_defaults(self):
+        server_args = self._make_args(benchmark_prefill_sampler="attention_profile")
+        self.assertEqual(server_args.benchmark_attention_profile_sample_ratio, 0.25)
+        self.assertEqual(server_args.benchmark_attention_profile_halton_ratio, 0.25)
 
     def test_benchmark_warmup_iterations_negative_rejected(self):
         with self.assertRaisesRegex(ValueError, "must be >= 0"):
@@ -629,12 +596,14 @@ class TestBenchmarkArgs(unittest.TestCase):
     def test_benchmark_values_not_validated_without_benchmark_mode(self):
         server_args = ServerArgs(
             model_path="dummy",
-            benchmark_prefill_granularity=0,
-            benchmark_prefill_kv_read_granularity=1025,
+            benchmark_cuda_graph_prefill_max_new_token_samples=0,
+            benchmark_attention_profile_sample_ratio=2,
             benchmark_warmup_iterations=-5,
         )
-        self.assertEqual(server_args.benchmark_prefill_granularity, 0)
-        self.assertEqual(server_args.benchmark_prefill_kv_read_granularity, 1025)
+        self.assertEqual(
+            server_args.benchmark_cuda_graph_prefill_max_new_token_samples, 0
+        )
+        self.assertEqual(server_args.benchmark_attention_profile_sample_ratio, 2)
 
 
 class TestPortArgs(unittest.TestCase):

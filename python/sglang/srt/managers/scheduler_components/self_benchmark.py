@@ -12,13 +12,20 @@ from enum import Enum
 from typing import TYPE_CHECKING, Optional
 
 import msgspec
-import numpy as np
 
 from sglang.srt.disaggregation.utils import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.environ import envs
 from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
 from sglang.srt.managers.scheduler_components.self_benchmark_decode import (
     SyntheticDecodeBatchBuilder,
+)
+from sglang.srt.managers.scheduler_components.self_benchmark_samplers import (
+    AttentionProfilePrefillSampler,
+    BenchmarkPoint,
+    BenchmarkSampler,
+    CudaGraphDecodeSampler,
+    CudaGraphPrefillSampler,
+    _balanced_partition,
 )
 from sglang.srt.managers.utils import validate_input_length
 from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams
@@ -40,21 +47,10 @@ SELF_BENCHMARK_DUMMY_TOKEN_ID = 0
 @dataclass
 class SelfBenchmarkConfig:
     mode: str
-    prefill_isl_granularity: int = 16
-    prefill_kv_read_granularity: int = 1
-    decode_length_granularity: int = 6
-    decode_batch_size_granularity: int = 6
+    prefill_sampler: BenchmarkSampler
+    decode_sampler: BenchmarkSampler
     warmup_iterations: int = 5
     output_path: str = "/tmp/benchmark_results.json"
-
-
-@dataclass
-class BenchmarkPoint:
-    point_type: str
-    isl: int = 0
-    kv_read_tokens: int = 0
-    context_length: int = 0
-    batch_size: int = 0
 
 
 @dataclass
@@ -91,8 +87,7 @@ class SelfBenchmark:
     only on homogeneous state.
     """
 
-    MAX_AXIS_GRANULARITY = 1024
-    MAX_GRID_POINTS = 4096
+    MAX_AXIS_SAMPLES = 1024
 
     @classmethod
     def create_if_enabled(cls, scheduler: Scheduler) -> Optional[SelfBenchmark]:
@@ -149,41 +144,34 @@ class SelfBenchmark:
         if server_args.benchmark_mode is None:
             return
 
-        # Non-positive values collapse an axis to one point, while very large
-        # values can exhaust host memory before the event loop starts.
+        # Large values can exhaust host memory before the event loop starts.
         for name in (
-            "benchmark_prefill_granularity",
-            "benchmark_prefill_kv_read_granularity",
-            "benchmark_decode_length_granularity",
-            "benchmark_decode_batch_granularity",
+            "benchmark_cuda_graph_prefill_max_new_token_samples",
+            "benchmark_cuda_graph_prefill_max_kv_read_token_samples",
+            "benchmark_cuda_graph_prefill_max_batch_size_samples",
+            "benchmark_cuda_graph_decode_max_kv_read_token_samples",
+            "benchmark_cuda_graph_decode_max_batch_size_samples",
         ):
             value = getattr(server_args, name)
             flag = f"--{name.replace('_', '-')}"
             if value < 1:
                 raise ValueError(f"{flag} must be >= 1 when --benchmark-mode is set.")
-            if value > cls.MAX_AXIS_GRANULARITY:
+            if value > cls.MAX_AXIS_SAMPLES:
                 raise ValueError(
-                    f"{flag} must be <= {cls.MAX_AXIS_GRANULARITY} "
+                    f"{flag} must be <= {cls.MAX_AXIS_SAMPLES} "
                     "when --benchmark-mode is set."
                 )
 
-        grid_points = {
-            "prefill": server_args.benchmark_prefill_granularity
-            * server_args.benchmark_prefill_kv_read_granularity,
-            "decode": server_args.benchmark_decode_length_granularity
-            * server_args.benchmark_decode_batch_granularity,
-        }
-        requested_grid_points = (
-            sum(grid_points.values())
-            if server_args.benchmark_mode == "agg"
-            else grid_points[server_args.benchmark_mode]
-        )
-        if requested_grid_points > cls.MAX_GRID_POINTS:
-            raise ValueError(
-                f"--benchmark-mode {server_args.benchmark_mode} requests "
-                f"{requested_grid_points} grid points; the maximum is "
-                f"{cls.MAX_GRID_POINTS}."
-            )
+        for name in (
+            "benchmark_attention_profile_sample_ratio",
+            "benchmark_attention_profile_halton_ratio",
+        ):
+            value = getattr(server_args, name)
+            flag = f"--{name.replace('_', '-')}"
+            if not 0 < value <= 1:
+                raise ValueError(
+                    f"{flag} must be > 0 and <= 1 when --benchmark-mode is set."
+                )
 
         if server_args.benchmark_warmup_iterations < 0:
             raise ValueError(
@@ -196,16 +184,8 @@ class SelfBenchmark:
         self._decode_batch_builder = SyntheticDecodeBatchBuilder(scheduler)
         self.config = SelfBenchmarkConfig(
             mode=scheduler.server_args.benchmark_mode,
-            prefill_isl_granularity=scheduler.server_args.benchmark_prefill_granularity,
-            prefill_kv_read_granularity=(
-                scheduler.server_args.benchmark_prefill_kv_read_granularity
-            ),
-            decode_length_granularity=(
-                scheduler.server_args.benchmark_decode_length_granularity
-            ),
-            decode_batch_size_granularity=(
-                scheduler.server_args.benchmark_decode_batch_granularity
-            ),
+            prefill_sampler=self._create_prefill_sampler(scheduler),
+            decode_sampler=self._create_decode_sampler(scheduler),
             warmup_iterations=scheduler.server_args.benchmark_warmup_iterations,
             output_path=scheduler.server_args.benchmark_output_path,
         )
@@ -241,7 +221,7 @@ class SelfBenchmark:
         if self._write_results:
             self._invalidate_output()
         self._pending_seed_point: Optional[BenchmarkPoint] = None
-        self._pending_seed_extra_key: Optional[str] = None
+        self._pending_seed_extra_keys: Optional[list[str]] = None
         self._build_grid()
         if self._warmup_remaining == 0:
             self.phase = BenchmarkPhase.SWEEP
@@ -284,7 +264,7 @@ class SelfBenchmark:
             return
 
         point = self._grid[self._grid_index]
-        if point.point_type == "prefill" and point.kv_read_tokens > 0:
+        if point.point_type == "prefill" and point.prefill_kv_read_tokens > 0:
             injected = self._inject_prefill_seed(point)
             if injected > 0:
                 return
@@ -298,7 +278,8 @@ class SelfBenchmark:
             injected = self._inject_prefill(point=point)
         else:
             injected = self._inject_synthetic_decode(
-                context_length=point.context_length, batch_size=point.batch_size
+                total_kv_read_tokens=point.decode_kv_read_tokens,
+                batch_size=point.num_decode_requests,
             )
 
         if injected == 0:
@@ -366,6 +347,41 @@ class SelfBenchmark:
         self._active_reqs = []
         self._grid_index += 1
 
+    @staticmethod
+    def _create_prefill_sampler(scheduler: Scheduler) -> BenchmarkSampler:
+        server_args = scheduler.server_args
+        if server_args.benchmark_prefill_sampler == "attention_profile":
+            return AttentionProfilePrefillSampler(
+                scheduler,
+                sample_ratio=server_args.benchmark_attention_profile_sample_ratio,
+                halton_ratio=server_args.benchmark_attention_profile_halton_ratio,
+            )
+        return CudaGraphPrefillSampler(
+            scheduler,
+            max_new_token_samples=(
+                server_args.benchmark_cuda_graph_prefill_max_new_token_samples
+            ),
+            max_kv_read_token_samples=(
+                server_args.benchmark_cuda_graph_prefill_max_kv_read_token_samples
+            ),
+            max_batch_size_samples=(
+                server_args.benchmark_cuda_graph_prefill_max_batch_size_samples
+            ),
+        )
+
+    @staticmethod
+    def _create_decode_sampler(scheduler: Scheduler) -> BenchmarkSampler:
+        server_args = scheduler.server_args
+        return CudaGraphDecodeSampler(
+            scheduler,
+            max_kv_read_token_samples=(
+                server_args.benchmark_cuda_graph_decode_max_kv_read_token_samples
+            ),
+            max_batch_size_samples=(
+                server_args.benchmark_cuda_graph_decode_max_batch_size_samples
+            ),
+        )
+
     def _build_grid(self) -> None:
         mode = self.config.mode
         disaggregation_mode = self.scheduler.disaggregation_mode
@@ -377,7 +393,7 @@ class SelfBenchmark:
                 logger.warning(
                     "Skipping decode self-benchmark grid on disaggregated prefill worker"
                 )
-            logger.info("Self-benchmark grid: %d point(s)", len(self._grid))
+            self._log_grid_summary()
             return
 
         if disaggregation_mode == DisaggregationMode.DECODE:
@@ -387,14 +403,35 @@ class SelfBenchmark:
                 logger.warning(
                     "Skipping prefill self-benchmark grid on disaggregated decode worker"
                 )
-            logger.info("Self-benchmark grid: %d point(s)", len(self._grid))
+            self._log_grid_summary()
             return
 
         if mode in ("prefill", "agg"):
             self._build_prefill_grid()
         if mode in ("decode", "agg"):
             self._build_decode_grid()
-        logger.info("Self-benchmark grid: %d point(s)", len(self._grid))
+        self._log_grid_summary()
+
+    def _log_grid_summary(self) -> None:
+        phase_summaries = []
+        if self.config.mode in ("prefill", "agg") and self._supports_prefill_points():
+            prefill_points = sum(point.point_type == "prefill" for point in self._grid)
+            phase_summaries.append(
+                f"prefill={prefill_points} via "
+                f"{type(self.config.prefill_sampler).__name__}"
+            )
+        if self.config.mode in ("decode", "agg") and self._supports_decode_points():
+            decode_points = sum(point.point_type == "decode" for point in self._grid)
+            phase_summaries.append(
+                f"decode={decode_points} via "
+                f"{type(self.config.decode_sampler).__name__}"
+            )
+        details = ", ".join(phase_summaries) or "no compatible phases"
+        logger.info(
+            "Self-benchmark selected %d point(s) to sample (%s)",
+            len(self._grid),
+            details,
+        )
 
     def _supports_prefill_points(self) -> bool:
         return self.scheduler.disaggregation_mode != DisaggregationMode.DECODE
@@ -403,61 +440,10 @@ class SelfBenchmark:
         return self.scheduler.disaggregation_mode != DisaggregationMode.PREFILL
 
     def _build_prefill_grid(self) -> None:
-        n = max(1, self.config.prefill_isl_granularity)
-        max_isl = self._max_prefill_isl()
-        if max_isl < 1:
-            return
-        min_isl = min(10, max_isl)
-        for isl in np.unique(np.linspace(min_isl, max_isl, n, dtype=int)):
-            isl = int(isl)
-            for kv_read_tokens in self._prefill_kv_read_points(isl):
-                self._grid.append(
-                    BenchmarkPoint(
-                        point_type="prefill",
-                        isl=isl,
-                        kv_read_tokens=kv_read_tokens,
-                    )
-                )
-
-    def _prefill_kv_read_points(self, isl: int) -> list[int]:
-        n = max(1, self.config.prefill_kv_read_granularity)
-        if n == 1:
-            return [0]
-        max_kv_read_tokens = self._align_prefill_kv_read_tokens(isl - 1)
-        if max_kv_read_tokens < 1:
-            return [0]
-        raw_points = np.unique(np.linspace(0, max_kv_read_tokens, n, dtype=int))
-        points = {
-            self._align_prefill_kv_read_tokens(int(kv_read_tokens))
-            for kv_read_tokens in raw_points
-        }
-        return sorted(points)
-
-    def _align_prefill_kv_read_tokens(self, kv_read_tokens: int) -> int:
-        page_size = max(1, self.scheduler.page_size)
-        kv_read_tokens = max(0, kv_read_tokens)
-        return kv_read_tokens // page_size * page_size
+        self._grid.extend(self.config.prefill_sampler.sample())
 
     def _build_decode_grid(self) -> None:
-        n_len = max(1, self.config.decode_length_granularity)
-        n_bs = max(1, self.config.decode_batch_size_granularity)
-        max_ctx = self._max_decode_context_len()
-        if max_ctx < 1:
-            return
-        ctx_lens = np.unique(np.linspace(1, max_ctx, n_len, dtype=int))
-        for ctx_len_raw in ctx_lens:
-            ctx_len = int(ctx_len_raw)
-            max_bs = self._max_batch_size_for_context(ctx_len)
-            if max_bs < 1:
-                continue
-            for bs in np.unique(np.linspace(1, max_bs, n_bs, dtype=int)):
-                self._grid.append(
-                    BenchmarkPoint(
-                        point_type="decode",
-                        context_length=ctx_len,
-                        batch_size=int(bs),
-                    )
-                )
+        self._grid.extend(self.config.decode_sampler.sample())
 
     def _max_prefill_isl(self) -> int:
         return max(
@@ -493,15 +479,6 @@ class SelfBenchmark:
             ),
         )
 
-    def _max_batch_size_for_context(self, context_length: int) -> int:
-        max_running = max(1, getattr(self.scheduler, "max_running_requests", 1))
-        max_tokens = max(1, getattr(self.scheduler, "max_total_num_tokens", 1))
-        page_size = max(1, self.scheduler.page_size)
-        paged_context = ((context_length + page_size - 1) // page_size) * page_size
-        tokens_per_req = paged_context + page_size
-        token_capped = max(1, max_tokens // max(1, tokens_per_req))
-        return min(max_running, token_capped, self._max_decode_forward_batch_size())
-
     def _max_decode_forward_batch_size(self) -> int:
         """Return the configured decode-forward batch ceiling.
 
@@ -521,14 +498,15 @@ class SelfBenchmark:
     def _inject_warmup(self) -> int:
         if self._supports_decode_points() and self._should_use_decode_warmup():
             return self._inject_synthetic_decode(
-                context_length=min(256, self._max_decode_context_len()),
+                total_kv_read_tokens=min(256, self._max_decode_context_len()),
                 batch_size=1,
             )
         if self._supports_prefill_points() and self.config.mode in ("prefill", "agg"):
             return self._inject_prefill(
                 point=BenchmarkPoint(
                     point_type="prefill",
-                    isl=min(256, self._max_prefill_isl()),
+                    num_prefill_requests=1,
+                    prefill_new_kv_tokens=min(256, self._max_prefill_isl()),
                 )
             )
         return 0
@@ -540,77 +518,125 @@ class SelfBenchmark:
         )
 
     def _inject_prefill(
-        self, point: BenchmarkPoint, extra_key: Optional[str] = None
+        self, point: BenchmarkPoint, extra_keys: Optional[list[str]] = None
     ) -> int:
         # Chunked prefill requests need a decode step to reach the normal request
         # finished/release path. The benchmark still records only prefill FPMs.
+        try:
+            new_lengths = _balanced_partition(
+                point.prefill_new_kv_tokens,
+                point.num_prefill_requests,
+                minimum_units=1,
+            )
+            read_lengths = self._prefill_kv_read_lengths(point)
+        except ValueError:
+            return 0
         return self._inject_requests(
-            prompt_len=point.isl,
+            prompt_lens=[
+                new_tokens + kv_read_tokens
+                for new_tokens, kv_read_tokens in zip(new_lengths, read_lengths)
+            ],
             max_tokens=1,
-            n=1,
-            extra_key=extra_key,
+            extra_keys=extra_keys,
             track_active=True,
         )
 
     def _inject_prefill_seed(self, point: BenchmarkPoint) -> int:
-        if point.kv_read_tokens <= 0:
+        if point.prefill_kv_read_tokens <= 0:
             return 0
-        extra_key = self._seed_extra_key()
+        try:
+            read_lengths = self._prefill_kv_read_lengths(point)
+        except ValueError:
+            return 0
+        extra_keys = [
+            self._seed_extra_key(index) for index in range(point.num_prefill_requests)
+        ]
         injected = self._inject_requests(
-            prompt_len=point.kv_read_tokens,
+            prompt_lens=read_lengths,
             max_tokens=0,
-            n=1,
-            extra_key=extra_key,
+            extra_keys=extra_keys,
             track_active=False,
         )
-        if injected == 0:
+        if injected != point.num_prefill_requests:
             return 0
         self._pending_seed_point = point
-        self._pending_seed_extra_key = extra_key
+        self._pending_seed_extra_keys = extra_keys
         return injected
 
     def _inject_pending_seeded_prefill(self) -> None:
         point = self._pending_seed_point
-        extra_key = self._pending_seed_extra_key
+        extra_keys = self._pending_seed_extra_keys
         self._pending_seed_point = None
-        self._pending_seed_extra_key = None
-        if point is None or extra_key is None:
+        self._pending_seed_extra_keys = None
+        if point is None or extra_keys is None:
             return
 
-        actual_kv_read_tokens = self._cached_kv_read_tokens_for_point(point, extra_key)
-        if actual_kv_read_tokens != point.kv_read_tokens:
+        expected_read_lengths = self._prefill_kv_read_lengths(point)
+        new_lengths = _balanced_partition(
+            point.prefill_new_kv_tokens,
+            point.num_prefill_requests,
+            minimum_units=1,
+        )
+        measured_prompt_lengths = [
+            new_tokens + kv_read_tokens
+            for new_tokens, kv_read_tokens in zip(new_lengths, expected_read_lengths)
+        ]
+        actual_read_lengths = [
+            self._cached_kv_read_tokens(prompt_len, extra_key)
+            for prompt_len, extra_key in zip(measured_prompt_lengths, extra_keys)
+        ]
+        if actual_read_lengths != expected_read_lengths:
             logger.warning(
                 "Skipping benchmark point after seed cache validation failed: "
-                "point=%s expected_kv_read_tokens=%d actual_kv_read_tokens=%d",
+                "point=%s expected_kv_read_tokens=%s actual_kv_read_tokens=%s",
                 point,
-                point.kv_read_tokens,
-                actual_kv_read_tokens,
+                expected_read_lengths,
+                actual_read_lengths,
             )
             self._skip_grid_point(point, "seed_cache_validation_failed")
             return
 
         self._current = BenchmarkPointResult(point=point)
         self._active_reqs = []
-        injected = self._inject_prefill(point=point, extra_key=extra_key)
-        if injected == 0:
+        injected = self._inject_prefill(point=point, extra_keys=extra_keys)
+        if injected != point.num_prefill_requests:
             logger.warning("Skipping benchmark point with no valid requests: %s", point)
             self._skip_grid_point(point, "request_injection_failed")
 
-    def _inject_synthetic_decode(self, context_length: int, batch_size: int) -> int:
+    def _prefill_kv_read_lengths(self, point: BenchmarkPoint) -> list[int]:
+        if point.prefill_kv_read_tokens == 0:
+            return [0] * point.num_prefill_requests
+        return _balanced_partition(
+            point.prefill_kv_read_tokens,
+            point.num_prefill_requests,
+            unit=max(1, self.scheduler.page_size),
+            minimum_units=1,
+        )
+
+    def _inject_synthetic_decode(
+        self, total_kv_read_tokens: int, batch_size: int
+    ) -> int:
         if not self._synthetic_decode_supported():
             return 0
 
         max_context = self._max_decode_context_len()
         if max_context < 1:
             return 0
-        context_length = max(1, min(context_length, max_context))
         batch_size = max(1, batch_size)
+        try:
+            context_lengths = _balanced_partition(
+                total_kv_read_tokens, batch_size, minimum_units=1
+            )
+        except ValueError:
+            return 0
+        if any(length > max_context for length in context_lengths):
+            return 0
 
         if not self.scheduler.running_batch.is_empty():
             return 0
 
         reqs = []
-        for _ in range(batch_size):
+        for context_length in context_lengths:
             req = self._new_synthetic_req(prompt_len=context_length, max_tokens=2)
             self.scheduler.init_req_max_new_tokens(req)
             if req.sampling_params.max_new_tokens < 2:
@@ -621,7 +647,7 @@ class SelfBenchmark:
                     context_length,
                     req.sampling_params.max_new_tokens,
                 )
-                continue
+                return 0
             error_msg = validate_input_length(
                 req,
                 self.scheduler.max_req_input_len,
@@ -629,7 +655,7 @@ class SelfBenchmark:
             )
             if error_msg:
                 logger.warning("Skipping invalid benchmark request: %s", error_msg)
-                continue
+                return 0
             req.skip_radix_cache_insert = True
             # Model the normal post-prefill boundary: prefill has produced one
             # output token, but decode has not yet allocated KV for that token.
@@ -644,7 +670,7 @@ class SelfBenchmark:
             return 0
 
         try:
-            batch = self._decode_batch_builder.build(reqs, context_length)
+            batch = self._decode_batch_builder.build(reqs, context_lengths)
         except Exception:
             # A rank-local skip would let successful peers publish running_batch
             # and enter model collectives alone. Clean up what we can, then let the
@@ -661,18 +687,23 @@ class SelfBenchmark:
 
     def _inject_requests(
         self,
-        prompt_len: int,
+        prompt_lens: list[int],
         max_tokens: int,
-        n: int,
-        extra_key: Optional[str] = None,
+        extra_keys: Optional[list[Optional[str]]] = None,
         track_active: bool = True,
     ) -> int:
         max_prompt_len = self._max_valid_input_len()
         if max_prompt_len < 1:
             return 0
-        prompt_len = max(1, min(prompt_len, max_prompt_len))
-        injected = 0
-        for _ in range(n):
+        if extra_keys is None:
+            extra_keys = [None] * len(prompt_lens)
+        if len(extra_keys) != len(prompt_lens):
+            raise ValueError("extra_keys must match prompt_lens")
+
+        reqs: list[Req] = []
+        for prompt_len, extra_key in zip(prompt_lens, extra_keys):
+            if prompt_len < 1 or prompt_len > max_prompt_len:
+                return 0
             req = self._new_synthetic_req(
                 prompt_len=prompt_len,
                 max_tokens=max_tokens,
@@ -687,7 +718,7 @@ class SelfBenchmark:
                     max_tokens,
                     req.sampling_params.max_new_tokens,
                 )
-                continue
+                return 0
             error_msg = validate_input_length(
                 req,
                 self.scheduler.max_req_input_len,
@@ -695,17 +726,19 @@ class SelfBenchmark:
             )
             if error_msg:
                 logger.warning("Skipping invalid benchmark request: %s", error_msg)
-                continue
+                return 0
             # Synthetic requests use FAKE_BOOTSTRAP_HOST to avoid real disagg
             # transfer, which makes Req default to skipping cache insert. Chunked
             # prefill still needs unfinished-request cache bookkeeping so that
             # prefix_indices advance between chunks.
             req.skip_radix_cache_insert = False
+            reqs.append(req)
+
+        for req in reqs:
             self.scheduler._add_request_to_queue(req)
             if track_active:
                 self._active_reqs.append(req)
-            injected += 1
-        return injected
+        return len(reqs)
 
     def _new_synthetic_req(
         self, prompt_len: int, max_tokens: int, extra_key: Optional[str] = None
@@ -743,15 +776,13 @@ class SelfBenchmark:
         req.suppress_output = True
         return req
 
-    def _cached_kv_read_tokens_for_point(
-        self, point: BenchmarkPoint, extra_key: str
-    ) -> int:
+    def _cached_kv_read_tokens(self, prompt_len: int, extra_key: str) -> int:
         if envs.SGLANG_RADIX_FORCE_MISS.get():
             return 0
         if getattr(self.scheduler.tree_cache, "disable", True):
             return 0
-        token_ids = array("q", [SELF_BENCHMARK_DUMMY_TOKEN_ID] * point.isl)
-        max_prefix_len = max(point.isl - 1, 0)
+        token_ids = array("q", [SELF_BENCHMARK_DUMMY_TOKEN_ID] * prompt_len)
+        max_prefix_len = max(prompt_len - 1, 0)
         match_result = self.scheduler.tree_cache.match_prefix(
             MatchPrefixParams(
                 key=RadixKey(
@@ -762,8 +793,8 @@ class SelfBenchmark:
         )
         return len(match_result.device_indices)
 
-    def _seed_extra_key(self) -> str:
-        return f"{SELF_BENCHMARK_REQ_PREFIX}kv_seed_{self._grid_index}"
+    def _seed_extra_key(self, request_index: int) -> str:
+        return f"{SELF_BENCHMARK_REQ_PREFIX}kv_seed_{self._grid_index}_{request_index}"
 
     def _synthetic_decode_supported(self) -> bool:
         if not self.scheduler.is_generation:
@@ -871,7 +902,7 @@ class SelfBenchmark:
         completed_points = len(self._results)
         skipped_count = len(self._skipped_points)
         output = {
-            "schema_version": 1,
+            "schema_version": 2,
             "scope": "local_diagnostics",
             "status": "complete",
             "valid": completed_points == expected_points and skipped_count == 0,
@@ -924,7 +955,7 @@ class SelfBenchmark:
         except FileNotFoundError:
             pass
         output = {
-            "schema_version": 1,
+            "schema_version": 2,
             "scope": "local_diagnostics",
             "status": "running",
             "valid": False,

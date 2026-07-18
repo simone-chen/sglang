@@ -1328,19 +1328,38 @@ class ServerArgs:
             choices=["prefill", "decode", "agg"],
         ),
     ] = None
-    benchmark_prefill_granularity: A[
-        int, "Number of ISL sample points for self-benchmark prefill sweep."
-    ] = 16
-    benchmark_prefill_kv_read_granularity: A[
+    benchmark_prefill_sampler: A[
+        Literal["cuda_graph", "attention_profile"],
+        Arg(
+            help="Prefill point sampler for the startup self-benchmark.",
+            choices=["cuda_graph", "attention_profile"],
+        ),
+    ] = "cuda_graph"
+    benchmark_attention_profile_sample_ratio: A[
+        float,
+        "Fraction of feasible attention-profile prefill points selected by Halton/maximin.",
+    ] = 0.25
+    benchmark_attention_profile_halton_ratio: A[
+        float,
+        "Fraction of the non-anchor attention-profile budget assigned to Halton projection before maximin fill.",
+    ] = 0.25
+    benchmark_cuda_graph_prefill_max_new_token_samples: A[
         int,
-        "Number of KV-read sample points per ISL for self-benchmark prefill sweep. The default keeps the existing miss-only sweep.",
-    ] = 1
-    benchmark_decode_length_granularity: A[
-        int, "Number of context length sample points for self-benchmark decode sweep."
-    ] = 6
-    benchmark_decode_batch_granularity: A[
-        int, "Number of batch size sample points per decode context length."
-    ] = 6
+        "Maximum in-graph prefill new-token axis samples. Eager-tail points are additional.",
+    ] = 64
+    benchmark_cuda_graph_prefill_max_kv_read_token_samples: A[
+        int, "Maximum KV-read axis samples per CUDA-graph prefill shape."
+    ] = 16
+    benchmark_cuda_graph_prefill_max_batch_size_samples: A[
+        int, "Maximum batch-size samples per CUDA-graph prefill token shape."
+    ] = 3
+    benchmark_cuda_graph_decode_max_kv_read_token_samples: A[
+        int, "Maximum KV-read axis samples per CUDA-graph decode batch shape."
+    ] = 128
+    benchmark_cuda_graph_decode_max_batch_size_samples: A[
+        int,
+        "Maximum in-graph decode batch-size samples. Eager-tail points are additional.",
+    ] = 128
     benchmark_warmup_iterations: A[
         int,
         "Number of warmup forward passes before collecting benchmark data.",
