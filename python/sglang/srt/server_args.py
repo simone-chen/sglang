@@ -1351,8 +1351,9 @@ class ServerArgs:
         int, "Maximum KV-read axis samples per CUDA-graph prefill shape."
     ] = 16
     benchmark_cuda_graph_prefill_max_batch_size_samples: A[
-        int, "Maximum batch-size samples per CUDA-graph prefill token shape."
-    ] = 3
+        int,
+        "Maximum log-spaced batch-size samples per CUDA-graph prefill token shape; the smallest and largest feasible presets are retained.",
+    ] = 5
     benchmark_cuda_graph_decode_max_kv_read_token_samples: A[
         int, "Maximum KV-read axis samples per CUDA-graph decode batch shape."
     ] = 128

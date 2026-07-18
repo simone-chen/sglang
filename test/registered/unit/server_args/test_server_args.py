@@ -585,6 +585,13 @@ class TestBenchmarkArgs(unittest.TestCase):
         self.assertEqual(server_args.benchmark_attention_profile_sample_ratio, 0.25)
         self.assertEqual(server_args.benchmark_attention_profile_halton_ratio, 0.25)
 
+    def test_benchmark_cuda_graph_prefill_batch_sample_default(self):
+        server_args = self._make_args()
+        self.assertEqual(
+            server_args.benchmark_cuda_graph_prefill_max_batch_size_samples,
+            5,
+        )
+
     def test_benchmark_warmup_iterations_negative_rejected(self):
         with self.assertRaisesRegex(ValueError, "must be >= 0"):
             self._make_args(benchmark_warmup_iterations=-1)

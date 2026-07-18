@@ -323,6 +323,7 @@ class CudaGraphPrefillSampler(BenchmarkSampler):
         return points
 
     def _batch_sizes(self, new_tokens: int) -> list[int]:
+        """Return log-spaced legal presets, retaining both batch endpoints."""
         max_batch = min(
             new_tokens,
             self.limits.max_running_requests,
@@ -340,7 +341,7 @@ class CudaGraphPrefillSampler(BenchmarkSampler):
             value for value in _powers_of_two_up_to(legal[-1]) if value in legal_set
         ]
         presets.append(legal[-1])
-        return sorted(set(presets))[: self.max_batch_size_samples]
+        return _uniformly_limit_axis(presets, self.max_batch_size_samples)
 
     def _kv_read_points(self, new_tokens: int, batch_size: int) -> list[int]:
         if getattr(self.scheduler.tree_cache, "disable", True):

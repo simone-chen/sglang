@@ -53,7 +53,7 @@ You can find all arguments by `python3 -m sglang.launch_server --help`
 - To enable fp8 weight quantization, add `--quantization fp8` on a fp16 checkpoint or directly load a fp8 checkpoint without specifying any arguments.
 - To enable fp8 kv cache quantization, add `--kv-cache-dtype fp8_e4m3` or `--kv-cache-dtype fp8_e5m2`.
 - To enable deterministic inference and batch invariant operations, add `--enable-deterministic-inference`. More details can be found in [deterministic inference document](../advanced_features/deterministic_inference.md).
-- To collect scheduler-local performance points before serving, enable the startup self-benchmark. The default prefill sampler follows CUDA-graph boundaries; use `--benchmark-prefill-sampler attention_profile` for the DSA attention-profile sampler. The selected point count and sampler names are logged before the sweep.
+- To collect scheduler-local performance points before serving, enable the startup self-benchmark. The default prefill sampler follows CUDA-graph boundaries and samples up to five log-spaced batch presets while retaining the smallest and largest feasible batches. Use `--benchmark-prefill-sampler attention_profile` for the DSA attention-profile sampler. Prefill KV-read points seed the radix cache with synthetic allocations, so each point needs only one measured prefill. The selected point count and sampler names are logged before the sweep.
 
   ```bash
   python -m sglang.launch_server \

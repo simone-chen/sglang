@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 from unittest import mock
 
 import sglang.srt.managers.scheduler_components.self_benchmark_decode as self_benchmark_decode_module
+import sglang.srt.managers.scheduler_components.self_benchmark_prefill as self_benchmark_prefill_module
 from sglang.srt.disaggregation.utils import DisaggregationMode
 from sglang.srt.managers.schedule_batch import compute_extend_logprob_start_len
 from sglang.srt.managers.scheduler_components.self_benchmark import (
@@ -255,6 +256,38 @@ class TestSelfBenchmark(CustomTestCase):
         new_token_points = {point.prefill_new_kv_tokens for point in sampler.sample()}
 
         self.assertEqual(new_token_points, {5, 6, 10, 20, 40, 64})
+
+    def test_cuda_graph_prefill_batch_samples_are_log_spaced_and_keep_maximum(self):
+        scheduler = self._scheduler()
+        scheduler.max_req_input_len = 129
+        scheduler.max_req_len = 130
+        scheduler.max_total_num_tokens = 8192
+        scheduler.max_running_requests = 64
+        scheduler.max_prefill_tokens = 64
+        sampler = CudaGraphPrefillSampler(
+            scheduler,
+            max_new_token_samples=1,
+            max_kv_read_token_samples=1,
+            max_batch_size_samples=5,
+        )
+
+        self.assertEqual(sampler._batch_sizes(64), [1, 4, 8, 32, 64])
+
+    def test_cuda_graph_prefill_single_batch_sample_keeps_maximum(self):
+        scheduler = self._scheduler()
+        scheduler.max_req_input_len = 65
+        scheduler.max_req_len = 66
+        scheduler.max_total_num_tokens = 4096
+        scheduler.max_running_requests = 32
+        scheduler.max_prefill_tokens = 32
+        sampler = CudaGraphPrefillSampler(
+            scheduler,
+            max_new_token_samples=1,
+            max_kv_read_token_samples=1,
+            max_batch_size_samples=1,
+        )
+
+        self.assertEqual(sampler._batch_sizes(32), [32])
 
     def test_halton_maximin_uses_ratio_and_keeps_corner_anchors(self):
         points = [
@@ -762,7 +795,7 @@ class TestSelfBenchmark(CustomTestCase):
         prefill_points = [p for p in benchmark._grid if p.point_type == "prefill"]
         self.assertTrue(all(p.prefill_kv_read_tokens % 8 == 0 for p in prefill_points))
 
-    def test_prefill_kv_read_point_seeds_then_measures_with_same_extra_key(self):
+    def test_prefill_kv_read_point_synthetically_seeds_and_measures_once(self):
         scheduler = self._scheduler()
         scheduler.server_args.benchmark_mode = "prefill"
         benchmark = SelfBenchmark(scheduler)
@@ -783,6 +816,7 @@ class TestSelfBenchmark(CustomTestCase):
         benchmark._grid = [point]
         benchmark._grid_index = 0
         benchmark._inject_requests = fake_inject_requests
+        benchmark._prefill_cache_builder.seed = mock.Mock(return_value=1)
 
         def fake_cached_kv_read_tokens(prompt_len, extra_key):
             cache_validation_calls.append((prompt_len, extra_key))
@@ -792,23 +826,18 @@ class TestSelfBenchmark(CustomTestCase):
 
         benchmark.maybe_schedule_next()
 
-        self.assertIsNone(benchmark._current)
-        self.assertIs(benchmark._pending_seed_point, point)
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0]["prompt_lens"], [8])
-        self.assertEqual(calls[0]["max_tokens"], 0)
-        self.assertFalse(calls[0]["track_active"])
-
-        benchmark.maybe_schedule_next()
-
         self.assertIsNotNone(benchmark._current)
+        benchmark._prefill_cache_builder.seed.assert_called_once()
+        seed_reqs, seed_lengths = benchmark._prefill_cache_builder.seed.call_args.args
+        self.assertEqual(seed_lengths, [8])
+        self.assertEqual(len(seed_reqs), 1)
+        self.assertEqual(len(seed_reqs[0].origin_input_ids), 8)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["prompt_lens"], [16])
+        self.assertEqual(calls[0]["max_tokens"], 1)
+        self.assertTrue(calls[0]["track_active"])
         self.assertEqual(cache_validation_calls, [(16, calls[0]["extra_keys"][0])])
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(calls[1]["prompt_lens"], [16])
-        self.assertEqual(calls[1]["max_tokens"], 1)
-        self.assertTrue(calls[1]["track_active"])
-        self.assertEqual(calls[0]["extra_keys"], calls[1]["extra_keys"])
-        self.assertIsNone(benchmark._pending_seed_extra_keys)
+        self.assertEqual(seed_reqs[0].extra_key, calls[0]["extra_keys"][0])
 
     def test_prefill_kv_read_point_skips_when_seed_validation_misses(self):
         scheduler = self._scheduler()
@@ -830,15 +859,14 @@ class TestSelfBenchmark(CustomTestCase):
         benchmark._grid = [point]
         benchmark._grid_index = 0
         benchmark._inject_requests = fake_inject_requests
+        benchmark._prefill_cache_builder.seed = mock.Mock(return_value=1)
         benchmark._cached_kv_read_tokens = lambda _prompt_len, _extra_key: 0
 
         benchmark.maybe_schedule_next()
-        benchmark.maybe_schedule_next()
 
         self.assertIsNone(benchmark._current)
-        self.assertIsNone(benchmark._pending_seed_point)
         self.assertEqual(benchmark._grid_index, 1)
-        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls, [])
         self.assertEqual(len(benchmark._skipped_points), 1)
         self.assertEqual(
             benchmark._skipped_points[0].reason, "seed_cache_validation_failed"
@@ -935,6 +963,83 @@ class TestSelfBenchmark(CustomTestCase):
         self.assertEqual(type(captured["payload"]).__name__, "RelayPayload")
         self.assertEqual(captured["payload"].bonus_tokens.tolist(), [0])
         self.assertIsNone(batch.input_ids)
+
+    def test_prefill_cache_builder_allocates_and_commits_without_forward(self):
+        scheduler = _prepare_decode_scheduler(self._scheduler())
+        scheduler.req_to_token_pool = object()
+        scheduler.token_to_kv_pool_allocator = object()
+        scheduler.enable_overlap = False
+        scheduler.dllm_config = None
+        scheduler.enable_hisparse = False
+        root_node = object()
+        scheduler.tree_cache.root_node = root_node
+        benchmark = SelfBenchmark(scheduler)
+        captured = {}
+
+        class _FakeBatch:
+            def __init__(self, **kwargs):
+                self.reqs = kwargs["reqs"]
+                self.tree_cache = kwargs["tree_cache"]
+                self.device = "cpu"
+                captured["batch"] = self
+
+        out_cache_loc = object()
+        req_pool_indices = object()
+        req_pool_indices_cpu = object()
+        alloc_for_extend = mock.Mock(
+            return_value=(out_cache_loc, req_pool_indices, req_pool_indices_cpu)
+        )
+        release_kv_cache = mock.Mock()
+        with (
+            mock.patch.object(
+                self_benchmark_prefill_module.ScheduleBatch,
+                "init_new",
+                staticmethod(lambda **kwargs: _FakeBatch(**kwargs)),
+            ),
+            mock.patch.object(
+                self_benchmark_prefill_module,
+                "alloc_for_extend",
+                alloc_for_extend,
+            ),
+            mock.patch.object(
+                self_benchmark_prefill_module,
+                "release_kv_cache",
+                release_kv_cache,
+            ),
+        ):
+            reqs = [
+                benchmark._new_synthetic_req(prompt_len=8, max_tokens=0),
+                benchmark._new_synthetic_req(prompt_len=4, max_tokens=0),
+            ]
+            seeded = benchmark._prefill_cache_builder.seed(reqs, [8, 4])
+
+        batch = captured["batch"]
+        self.assertEqual(seeded, 2)
+        alloc_for_extend.assert_called_once_with(batch)
+        self.assertEqual(batch.prefix_lens, [0, 0])
+        self.assertEqual(batch.extend_lens, [8, 4])
+        self.assertEqual(batch.extend_num_tokens, 12)
+        self.assertEqual(batch.seq_lens_cpu.tolist(), [8, 4])
+        self.assertEqual(batch.seq_lens.tolist(), [8, 4])
+        self.assertEqual(batch.orig_seq_lens.tolist(), [8, 4])
+        self.assertEqual(batch.seq_lens_sum, 12)
+        self.assertTrue(batch.forward_mode.is_extend())
+        self.assertIs(batch.out_cache_loc, out_cache_loc)
+        self.assertIs(batch.req_pool_indices, req_pool_indices)
+        self.assertIs(batch.req_pool_indices_cpu, req_pool_indices_cpu)
+        self.assertEqual(release_kv_cache.call_count, 2)
+        for req, context_length, call in zip(
+            reqs, [8, 4], release_kv_cache.call_args_list
+        ):
+            self.assertEqual(req.kv_committed_len, context_length)
+            self.assertEqual(req.kv_allocated_len, context_length)
+            self.assertEqual(req.already_computed, context_length)
+            self.assertTrue(req.synthetic_benchmark_kv_placed)
+            self.assertIs(req.last_node, root_node)
+            self.assertIs(req.last_host_node, root_node)
+            self.assertIs(req.best_match_node, root_node)
+            self.assertEqual(call.args, (req, scheduler.tree_cache))
+            self.assertEqual(call.kwargs, {"is_insert": True})
 
     def test_synthetic_req_matches_dp_attention_logprob_accounting(self):
         scheduler = _prepare_decode_scheduler(self._scheduler())

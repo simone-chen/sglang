@@ -19,6 +19,9 @@ from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
 from sglang.srt.managers.scheduler_components.self_benchmark_decode import (
     SyntheticDecodeBatchBuilder,
 )
+from sglang.srt.managers.scheduler_components.self_benchmark_prefill import (
+    SyntheticPrefillCacheBuilder,
+)
 from sglang.srt.managers.scheduler_components.self_benchmark_samplers import (
     AttentionProfilePrefillSampler,
     BenchmarkPoint,
@@ -182,6 +185,7 @@ class SelfBenchmark:
     def __init__(self, scheduler: Scheduler):
         self.scheduler = scheduler
         self._decode_batch_builder = SyntheticDecodeBatchBuilder(scheduler)
+        self._prefill_cache_builder = SyntheticPrefillCacheBuilder(scheduler)
         self.config = SelfBenchmarkConfig(
             mode=scheduler.server_args.benchmark_mode,
             prefill_sampler=self._create_prefill_sampler(scheduler),
@@ -220,8 +224,6 @@ class SelfBenchmark:
         self._output_path = self._rank_output_path(self.config.output_path)
         if self._write_results:
             self._invalidate_output()
-        self._pending_seed_point: Optional[BenchmarkPoint] = None
-        self._pending_seed_extra_keys: Optional[list[str]] = None
         self._build_grid()
         if self._warmup_remaining == 0:
             self.phase = BenchmarkPhase.SWEEP
@@ -255,27 +257,23 @@ class SelfBenchmark:
                 self.phase = BenchmarkPhase.SWEEP
             return
 
-        if self._pending_seed_point is not None:
-            self._inject_pending_seeded_prefill()
-            return
-
         if self._grid_index >= len(self._grid):
             self._finish()
             return
 
         point = self._grid[self._grid_index]
+        extra_keys = None
         if point.point_type == "prefill" and point.prefill_kv_read_tokens > 0:
-            injected = self._inject_prefill_seed(point)
-            if injected > 0:
+            extra_keys, failure_reason = self._inject_prefill_seed(point)
+            if extra_keys is None:
+                logger.warning("Skipping benchmark point with no valid seed: %s", point)
+                self._skip_grid_point(point, failure_reason or "seed_injection_failed")
                 return
-            logger.warning("Skipping benchmark point with no valid seed: %s", point)
-            self._skip_grid_point(point, "seed_injection_failed")
-            return
 
         self._current = BenchmarkPointResult(point=point)
         self._active_reqs = []
         if point.point_type == "prefill":
-            injected = self._inject_prefill(point=point)
+            injected = self._inject_prefill(point=point, extra_keys=extra_keys)
         else:
             injected = self._inject_synthetic_decode(
                 total_kv_read_tokens=point.decode_kv_read_tokens,
@@ -541,35 +539,31 @@ class SelfBenchmark:
             track_active=True,
         )
 
-    def _inject_prefill_seed(self, point: BenchmarkPoint) -> int:
+    def _inject_prefill_seed(
+        self, point: BenchmarkPoint
+    ) -> tuple[Optional[list[str]], Optional[str]]:
         if point.prefill_kv_read_tokens <= 0:
-            return 0
+            return None, "seed_injection_failed"
         try:
             read_lengths = self._prefill_kv_read_lengths(point)
         except ValueError:
-            return 0
+            return None, "seed_injection_failed"
         extra_keys = [
             self._seed_extra_key(index) for index in range(point.num_prefill_requests)
         ]
-        injected = self._inject_requests(
-            prompt_lens=read_lengths,
-            max_tokens=0,
-            extra_keys=extra_keys,
-            track_active=False,
-        )
+        seed_reqs = [
+            self._new_synthetic_req(
+                prompt_len=read_length,
+                max_tokens=0,
+                extra_key=extra_key,
+            )
+            for read_length, extra_key in zip(read_lengths, extra_keys)
+        ]
+        for req in seed_reqs:
+            req.skip_radix_cache_insert = False
+        injected = self._prefill_cache_builder.seed(seed_reqs, read_lengths)
         if injected != point.num_prefill_requests:
-            return 0
-        self._pending_seed_point = point
-        self._pending_seed_extra_keys = extra_keys
-        return injected
-
-    def _inject_pending_seeded_prefill(self) -> None:
-        point = self._pending_seed_point
-        extra_keys = self._pending_seed_extra_keys
-        self._pending_seed_point = None
-        self._pending_seed_extra_keys = None
-        if point is None or extra_keys is None:
-            return
+            return None, "seed_injection_failed"
 
         expected_read_lengths = self._prefill_kv_read_lengths(point)
         new_lengths = _balanced_partition(
@@ -593,15 +587,8 @@ class SelfBenchmark:
                 expected_read_lengths,
                 actual_read_lengths,
             )
-            self._skip_grid_point(point, "seed_cache_validation_failed")
-            return
-
-        self._current = BenchmarkPointResult(point=point)
-        self._active_reqs = []
-        injected = self._inject_prefill(point=point, extra_keys=extra_keys)
-        if injected != point.num_prefill_requests:
-            logger.warning("Skipping benchmark point with no valid requests: %s", point)
-            self._skip_grid_point(point, "request_injection_failed")
+            return None, "seed_cache_validation_failed"
+        return extra_keys, None
 
     def _prefill_kv_read_lengths(self, point: BenchmarkPoint) -> list[int]:
         if point.prefill_kv_read_tokens == 0:
