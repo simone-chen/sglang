@@ -77,17 +77,12 @@ class BenchmarkPhase(Enum):
 class SelfBenchmark:
     """Scheduler-local self benchmark.
 
-    Multi-rank lockstep assumption: the benchmark is constructed and advanced on
-    every scheduler rank, and FPM is forced on for all ranks during the sweep
-    (see metrics_reporter._init_fpm) so observe_forward_pass fires everywhere and
-    every rank advances WARMUP->SWEEP->DONE together. The grid (_build_grid) and
-    synthetic allocations are deterministic functions of the server args and the
-    homogeneous per-rank limits (max_total_num_tokens, page_size, max_req_len,
-    etc.), so each iteration runs an identical synthetic batch in the same
-    collective across ranks. There is intentionally no cross-rank barrier: any
-    per-rank, data-dependent skip in maybe_schedule_next / observe_forward_pass
-    would desync the collectives, so all skip/advance decisions here must depend
-    only on homogeneous state.
+    The benchmark is constructed on every scheduler rank, and FPM is forced on
+    for all ranks during the sweep (see metrics_reporter._init_fpm). Before a
+    point advances, every rank reports its phase, grid index, and outcome over
+    the CPU world group. This keeps a fast rank from launching the next model
+    collective while peers are still releasing the previous point's KV cache,
+    and turns rank-local skip/completion divergence into a clear error.
     """
 
     MAX_AXIS_SAMPLES = 1024
@@ -254,7 +249,7 @@ class SelfBenchmark:
 
         if self.phase == BenchmarkPhase.WARMUP:
             if self._inject_warmup() == 0:
-                self.phase = BenchmarkPhase.SWEEP
+                self._complete_warmup()
             return
 
         if self._grid_index >= len(self._grid):
@@ -299,8 +294,7 @@ class SelfBenchmark:
         if self.phase == BenchmarkPhase.WARMUP:
             self._warmup_remaining -= 1
             if self._warmup_remaining <= 0:
-                self.phase = BenchmarkPhase.SWEEP
-                self._active_reqs = []
+                self._complete_warmup()
             return
 
         if self._current is None:
@@ -333,17 +327,37 @@ class SelfBenchmark:
             logger.warning("Skipping benchmark point with no metrics: %s", point)
             self._skip_grid_point(point, "no_forward_pass_metrics")
             return
-        self._results.append(self._current)
-        self._advance_grid_point()
+        result = self._current
+        self._advance_grid_point("completed")
+        self._results.append(result)
 
     def _skip_grid_point(self, point: BenchmarkPoint, reason: str) -> None:
+        self._advance_grid_point(f"skipped:{reason}")
         self._skipped_points.append(SkippedBenchmarkPoint(point=point, reason=reason))
-        self._advance_grid_point()
 
-    def _advance_grid_point(self) -> None:
+    def _advance_grid_point(self, outcome: str) -> None:
+        self._synchronize_rank_state(outcome)
         self._current = None
         self._active_reqs = []
         self._grid_index += 1
+
+    def _complete_warmup(self) -> None:
+        self._synchronize_rank_state("warmup_complete")
+        self.phase = BenchmarkPhase.SWEEP
+        self._active_reqs = []
+
+    def _synchronize_rank_state(self, outcome: str) -> None:
+        world_group = getattr(self.scheduler, "world_group", None)
+        if world_group is None:
+            return
+
+        local_state = (self.phase.value, self._grid_index, outcome)
+        rank_states = world_group.all_gather_object(local_state)
+        if any(rank_state != local_state for rank_state in rank_states):
+            raise RuntimeError(
+                "Self-benchmark ranks diverged before state transition: "
+                f"{rank_states}"
+            )
 
     @staticmethod
     def _create_prefill_sampler(scheduler: Scheduler) -> BenchmarkSampler:
@@ -897,7 +911,13 @@ class SelfBenchmark:
             "completed_at_unix": time.time(),
             "identity": self._identity,
             "output_path": self._output_path,
-            "config": asdict(self.config),
+            "config": {
+                "mode": self.config.mode,
+                "prefill_sampler": type(self.config.prefill_sampler).__name__,
+                "decode_sampler": type(self.config.decode_sampler).__name__,
+                "warmup_iterations": self.config.warmup_iterations,
+                "output_path": self.config.output_path,
+            },
             "limits": {
                 "max_num_scheduled_tokens": getattr(
                     self.scheduler, "max_prefill_tokens", None

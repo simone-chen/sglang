@@ -3,7 +3,9 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 import json
+import mmap
 import os
+import threading
 import types
 import unittest
 from collections import deque
@@ -99,6 +101,7 @@ def _make_scheduler(output_path: str):
         running_batch=None,
         chunked_req=None,
         tree_cache=types.SimpleNamespace(disable=True),
+        world_group=_SingleRankWorldGroup(),
     )
 
 
@@ -108,6 +111,29 @@ class _FakeReq:
 
     def finished(self):
         return self._finished
+
+
+class _SingleRankWorldGroup:
+    def all_gather_object(self, state):
+        return [state]
+
+
+class _BlockingWorldGroup:
+    def __init__(self):
+        self.arrived = threading.Event()
+        self.release = threading.Event()
+
+    def all_gather_object(self, state):
+        self.arrived.set()
+        if not self.release.wait(timeout=1):
+            raise TimeoutError("test rank transition was not released")
+        return [state, state]
+
+
+class _DivergedWorldGroup:
+    def all_gather_object(self, state):
+        phase, grid_index, outcome = state
+        return [state, (phase, grid_index + 1, outcome)]
 
 
 def _prepare_decode_scheduler(scheduler):
@@ -208,6 +234,58 @@ class TestSelfBenchmark(CustomTestCase):
             ],
             1,
         )
+
+    def test_completed_point_waits_for_peer_before_advancing(self):
+        scheduler = self._scheduler()
+        scheduler.world_group = _BlockingWorldGroup()
+        benchmark = SelfBenchmark(scheduler)
+        point = BenchmarkPoint(
+            point_type="prefill",
+            num_prefill_requests=1,
+            prefill_new_kv_tokens=10,
+        )
+        self._start_point(benchmark, point)
+        benchmark._current.fpms.append({"wall_time": 0.1})
+        transition_done = threading.Event()
+
+        def save_point():
+            benchmark._save_current_point()
+            transition_done.set()
+
+        fast_rank = threading.Thread(target=save_point)
+        fast_rank.start()
+        try:
+            self.assertTrue(scheduler.world_group.arrived.wait(timeout=1))
+            self.assertFalse(transition_done.is_set())
+            self.assertEqual(benchmark._grid_index, 0)
+
+            scheduler.world_group.release.set()
+            fast_rank.join(timeout=1)
+
+            self.assertFalse(fast_rank.is_alive())
+            self.assertTrue(transition_done.is_set())
+            self.assertEqual(benchmark._grid_index, 1)
+        finally:
+            scheduler.world_group.release.set()
+            fast_rank.join(timeout=1)
+
+    def test_point_transition_rejects_rank_state_divergence(self):
+        scheduler = self._scheduler()
+        scheduler.world_group = _DivergedWorldGroup()
+        benchmark = SelfBenchmark(scheduler)
+        point = BenchmarkPoint(
+            point_type="prefill",
+            num_prefill_requests=1,
+            prefill_new_kv_tokens=10,
+        )
+        self._start_point(benchmark, point)
+        benchmark._current.fpms.append({"wall_time": 0.1})
+
+        with self.assertRaisesRegex(RuntimeError, "ranks diverged"):
+            benchmark._save_current_point()
+
+        self.assertEqual(benchmark._grid_index, 0)
+        self.assertIsNotNone(benchmark._current)
 
     def test_logs_selected_point_count_and_sampler_names(self):
         with self.assertLogs(
@@ -388,6 +466,26 @@ class TestSelfBenchmark(CustomTestCase):
         self.assertEqual(calls, ["done"])
         self.assertFalse(benchmark.active)
         self.assertIn("results", self._read_output(benchmark))
+
+    def test_output_serializes_sampler_config_without_deepcopy(self):
+        scheduler = self._scheduler()
+        with mmap.mmap(-1, 1) as mapped_memory:
+            scheduler.mapped_memory = mapped_memory
+            benchmark = SelfBenchmark(scheduler)
+
+            benchmark._write_output()
+
+        output = self._read_output(benchmark)
+        self.assertEqual(
+            output["config"],
+            {
+                "mode": "agg",
+                "prefill_sampler": "CudaGraphPrefillSampler",
+                "decode_sampler": "CudaGraphDecodeSampler",
+                "warmup_iterations": 0,
+                "output_path": self.output_path,
+            },
+        )
 
     def test_output_invalidation_replaces_stale_result_for_worker_path(self):
         # dp_rank 0 writes the caller-assigned base path; a stale prior-run
